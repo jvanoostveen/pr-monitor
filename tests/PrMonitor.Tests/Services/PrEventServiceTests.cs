@@ -18,20 +18,47 @@ public class PrEventServiceTests
     // ── Availability check ─────────────────────────────────────────────
 
     [Theory]
-    [InlineData(0, "[]", "", true, "Event subscriptions are enabled for your account.")]
-    [InlineData(-1, null, null, false, "The GitHub CLI (gh) could not be run.")]
+    [InlineData(0, "[]", "", true, true, "Event subscriptions are enabled for your account.")]
+    [InlineData(-1, null, null, false, false, "The GitHub CLI (gh) could not be run.")]
     [InlineData(1, "", "event subscriptions are in preview and not enabled for this account: HTTP 403: Event subscriptions are not enabled for this account (https://api.github.com/event-subscriptions)\n",
-        false, "Event subscriptions are not enabled for your GitHub account yet (preview).")]
-    [InlineData(1, "", "unknown command \"event\" for \"gh\"\n", false, "Requires GitHub CLI 2.105 or newer.")]
-    [InlineData(1, "", "\nHTTP 502: Bad Gateway\nsecond line\n", false, "HTTP 502: Bad Gateway")]
-    [InlineData(4, "", "", false, "gh exited with code 4.")]
-    public void ClassifyAvailability_MapsGhOutcomeToMessage(
-        int exitCode, string? output, string? stderr, bool ready, string message)
+        false, true, "Event subscriptions are not enabled for your GitHub account yet (preview).")]
+    [InlineData(1, "", "unknown command \"event\" for \"gh\"\n", false, true, "Requires GitHub CLI 2.105 or newer.")]
+    [InlineData(1, "", "\nHTTP 502: Bad Gateway\nsecond line\n", false, false, "HTTP 502: Bad Gateway")]
+    [InlineData(1, "", "HTTP 403: SAML SSO is not enabled for this token\n", false, false, "HTTP 403: SAML SSO is not enabled for this token")]
+    [InlineData(4, "", "", false, false, "gh exited with code 4.")]
+    public void ClassifyAvailability_MapsGhOutcomeToMessage_OnlyDefinitiveWhenGitHubOrGhSaysNo(
+        int exitCode, string? output, string? stderr, bool ready, bool definitive, string message)
     {
         var result = PrEventService.ClassifyAvailability(exitCode, output, stderr);
 
         Assert.Equal(ready, result.IsReady);
+        Assert.Equal(definitive, result.IsDefinitive);
         Assert.Equal(message, result.Message);
+    }
+
+    [Theory]
+    [InlineData(null, 5, true)]    // inconclusive, long enough ago
+    [InlineData(null, 4, false)]   // inconclusive, too recent
+    [InlineData(false, 60, false)] // definitively unavailable: only a Settings save checks again
+    [InlineData(true, 60, false)]  // available
+    public void ShouldRecheckAvailability_OnlyAfterAnInconclusiveCheck(bool? available, int minutesAgo, bool expected)
+    {
+        var now = new DateTimeOffset(2026, 12, 11, 12, 0, 0, TimeSpan.Zero);
+
+        Assert.Equal(expected, PrEventService.ShouldRecheckAvailability(available, now.AddMinutes(-minutesAgo), now));
+    }
+
+    // ── Subscription cleanup ───────────────────────────────────────────
+
+    [Theory]
+    [InlineData("https://api.github.com/event-subscriptions/sub_dcbed6bd4db4/events", "sub_dcbed6bd4db4")]
+    [InlineData("https://api.github.com/event-subscriptions//events", null)]
+    [InlineData("https://api.github.com/event-subscriptions/sub_1/other", null)]
+    [InlineData("https://api.github.com/event-subscriptions/a b/events", null)]
+    [InlineData("https://example.com/event-subscriptions/sub_1/events", null)]
+    public void SubscriptionIdFromEventsUrl_OnlyAcceptsTheEventsUrlShape(string eventsUrl, string? expected)
+    {
+        Assert.Equal(expected, PrEventService.SubscriptionIdFromEventsUrl(eventsUrl));
     }
 
     // ── Watched PRs ────────────────────────────────────────────────────

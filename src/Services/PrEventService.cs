@@ -15,8 +15,8 @@ namespace PrMonitor.Services;
 /// <remarks>
 /// Polling stays the source of truth: an event only says "something changed", and new PRs are
 /// still found by the search poll. Each watched PR has one subscription, created with a short-lived
-/// <c>gh event subscription create</c>, and one server-sent-events stream read in-process over a
-/// shared HTTP/2 connection. A long-running <c>gh event listen</c> per PR would cost ~65 MB each and
+/// <c>gh event subscription create</c>, and one server-sent-events stream read in-process over
+/// shared HTTP/2 connections. A long-running <c>gh event listen</c> per PR would cost ~65 MB each and
 /// outlive the app when it is killed.
 /// </remarks>
 public sealed class PrEventService : IDisposable
@@ -41,9 +41,17 @@ public sealed class PrEventService : IDisposable
     /// <summary>A stream that stays silent this long is reconnected, in case the connection died unnoticed.</summary>
     private static readonly TimeSpan StreamIdleTimeout = TimeSpan.FromMinutes(10);
 
+    /// <summary>How long a stream must have stayed connected to count as healthy (see <see cref="NextFailureCount"/>).</summary>
+    private static readonly TimeSpan MinHealthyConnection = TimeSpan.FromMinutes(1);
+
+    /// <summary>After an inconclusive availability check (e.g. no network yet at startup), check again this often.</summary>
+    internal static readonly TimeSpan AvailabilityRecheckInterval = TimeSpan.FromMinutes(5);
+
     private static readonly HttpClient Http = new(new SocketsHttpHandler
     {
         PooledConnectionLifetime = TimeSpan.FromHours(1),
+        // The streams never end, so they must not queue behind the server's per-connection stream limit.
+        EnableMultipleHttp2Connections = true,
     })
     {
         // Streams stay open indefinitely; idleness is handled by StreamIdleTimeout.
@@ -52,16 +60,30 @@ public sealed class PrEventService : IDisposable
         DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
     };
 
+    private sealed class Listener(CancellationTokenSource cts)
+    {
+        public CancellationTokenSource Cts { get; } = cts;
+
+        /// <summary>Set when the PR left the watched list: its subscription is deleted to free a place under the account limit.</summary>
+        public volatile bool DeleteSubscriptionOnStop;
+    }
+
+    internal sealed record Availability(bool IsReady, bool IsDefinitive, string Message);
+
     private readonly AppSettings _settings;
     private readonly DiagnosticsLogger _logger;
     private readonly object _gate = new();
-    private readonly Dictionary<string, CancellationTokenSource> _listeners = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Listener> _listeners = new(StringComparer.OrdinalIgnoreCase);
     private readonly CancellationTokenSource _disposeCts = new();
     /// <summary>At most this many short-lived <c>gh</c> calls at once (~65 MB each), so 20 listeners starting together don't spike memory.</summary>
     private readonly SemaphoreSlim _ghSlots = new(2, 2);
     private PollingService? _polling;
     private Task<string?>? _tokenTask;
+    /// <summary>True: usable. False: definitively not (preview not enabled, gh too old). Null: not known yet.</summary>
     private bool? _available;
+    private bool _availabilityCheckRunning;
+    private DateTimeOffset _lastAvailabilityCheck = DateTimeOffset.MinValue;
+    private string? _lastAvailabilityProblem;
     private bool _refreshPending;
     private DateTimeOffset _lastEventRefresh = DateTimeOffset.MinValue;
 
@@ -74,18 +96,22 @@ public sealed class PrEventService : IDisposable
     public void Subscribe(PollingService polling)
     {
         _polling = polling;
-        polling.Polled += (_, snapshot) => Reconcile(snapshot);
+        polling.Polled += (_, snapshot) =>
+        {
+            MaybeRecheckAvailability();
+            Reconcile(snapshot);
+        };
     }
 
     /// <summary>
-    /// Applies <see cref="AppSettings.UseEventSubscriptions"/>: stops every listener when it is off,
-    /// and checks availability (once per session, until it succeeds) when it is on.
+    /// Applies <see cref="AppSettings.UseEventSubscriptions"/>: stops every listener (and deletes its
+    /// subscription) when it is off, and checks availability until it succeeds when it is on.
     /// </summary>
     public void ApplySettings()
     {
         if (!_settings.UseEventSubscriptions)
         {
-            StopAll();
+            StopAll(deleteSubscriptions: true);
             return;
         }
 
@@ -93,48 +119,104 @@ public sealed class PrEventService : IDisposable
             _ = EnableAsync();
     }
 
-    private async Task EnableAsync()
+    private void MaybeRecheckAvailability()
     {
-        var result = await CheckAvailabilityAsync();
-        lock (_gate) _available = result.IsReady;
-
-        if (!result.IsReady)
+        bool recheck;
+        lock (_gate)
         {
-            _logger.Warn($"PrEventService: event subscriptions unavailable, staying on polling only. {result.Message}");
-            return;
+            recheck = _settings.UseEventSubscriptions
+                      && !_availabilityCheckRunning
+                      && ShouldRecheckAvailability(_available, _lastAvailabilityCheck, DateTimeOffset.UtcNow);
         }
-
-        _logger.Info("PrEventService: event subscriptions available.");
-        if (_polling?.LatestSnapshot is { } snapshot)
-            Reconcile(snapshot);
+        if (recheck)
+            _ = EnableAsync();
     }
 
-    /// <summary>Checks with a call that creates nothing whether event subscriptions work for this account.</summary>
+    internal static bool ShouldRecheckAvailability(bool? available, DateTimeOffset lastCheck, DateTimeOffset now) =>
+        available is null && now - lastCheck >= AvailabilityRecheckInterval;
+
+    private async Task EnableAsync()
+    {
+        lock (_gate)
+        {
+            if (_availabilityCheckRunning) return;
+            _availabilityCheckRunning = true;
+        }
+        try
+        {
+            await CheckAvailabilityAsync();
+        }
+        finally
+        {
+            lock (_gate) _availabilityCheckRunning = false;
+        }
+    }
+
+    /// <summary>
+    /// Checks with a call that creates nothing whether event subscriptions work for this account,
+    /// and records the outcome: a successful check (also one run from the Settings window) starts the
+    /// listeners, a definitive "no" keeps them off, an inconclusive failure is checked again later.
+    /// </summary>
     public async Task<AnalyzerCheckResult> CheckAvailabilityAsync()
     {
         var (output, stderr, exitCode) = await GhCli.RunAsync(
             _logger, "PrEventService", CancellationToken.None, "event", "subscription", "list", "--json", "id");
-        return ClassifyAvailability(exitCode, output, stderr);
+        var result = ClassifyAvailability(exitCode, output, stderr);
+
+        bool becameAvailable;
+        lock (_gate)
+        {
+            becameAvailable = result.IsReady && _available != true;
+            _lastAvailabilityCheck = DateTimeOffset.UtcNow;
+            if (result.IsReady || result.IsDefinitive)
+                _available = result.IsReady;
+            else if (_available != true)
+                _available = null; // inconclusive: never overrides a known state
+        }
+
+        if (result.IsReady)
+        {
+            _lastAvailabilityProblem = null;
+            if (becameAvailable)
+            {
+                _logger.Info("PrEventService: event subscriptions available.");
+                if (_polling?.LatestSnapshot is { } snapshot)
+                    Reconcile(snapshot);
+            }
+        }
+        else if (result.Message != _lastAvailabilityProblem)
+        {
+            _lastAvailabilityProblem = result.Message;
+            _logger.Warn(result.IsDefinitive
+                ? $"PrEventService: event subscriptions unavailable, staying on polling only. {result.Message}"
+                : $"PrEventService: could not check event subscriptions, trying again later. {result.Message}");
+        }
+
+        return new(result.IsReady, result.Message);
     }
 
-    internal static AnalyzerCheckResult ClassifyAvailability(int exitCode, string? output, string? stderr)
+    internal static Availability ClassifyAvailability(int exitCode, string? output, string? stderr)
     {
         if (exitCode == 0)
-            return new(true, "Event subscriptions are enabled for your account.");
+            return new(true, true, "Event subscriptions are enabled for your account.");
         if (output is null && stderr is null)
-            return new(false, "The GitHub CLI (gh) could not be run.");
+            return new(false, false, "The GitHub CLI (gh) could not be run.");
         if (IsNotEnabled(stderr))
-            return new(false, "Event subscriptions are not enabled for your GitHub account yet (preview).");
+            return new(false, true, "Event subscriptions are not enabled for your GitHub account yet (preview).");
         if (stderr?.Contains("unknown command", StringComparison.OrdinalIgnoreCase) == true)
-            return new(false, "Requires GitHub CLI 2.105 or newer.");
+            return new(false, true, "Requires GitHub CLI 2.105 or newer.");
 
-        var firstLine = stderr?.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .FirstOrDefault();
-        return new(false, string.IsNullOrEmpty(firstLine) ? $"gh exited with code {exitCode}." : firstLine);
+        return new(false, false, FirstLine(stderr) ?? $"gh exited with code {exitCode}.");
     }
 
+    /// <summary>Whether GitHub says event subscriptions are not enabled for this account (gh stderr or an API 403 body).</summary>
     internal static bool IsNotEnabled(string? text) =>
-        text?.Contains("not enabled", StringComparison.OrdinalIgnoreCase) == true;
+        text is not null
+        && text.Contains("event subscriptions", StringComparison.OrdinalIgnoreCase)
+        && text.Contains("not enabled", StringComparison.OrdinalIgnoreCase);
+
+    private static string? FirstLine(string? text) =>
+        text?.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).FirstOrDefault();
 
     /// <summary>
     /// The PRs to watch: your own, auto-merge first, then the rest; only github.com (event
@@ -167,10 +249,35 @@ public sealed class PrEventService : IDisposable
         && !line.StartsWith("id:", StringComparison.Ordinal)
         && !line.StartsWith("retry:", StringComparison.Ordinal);
 
+    /// <summary>
+    /// The subscription id in an events URL (<c>https://api.github.com/event-subscriptions/{id}/events</c>),
+    /// or null when the URL has another shape.
+    /// </summary>
+    internal static string? SubscriptionIdFromEventsUrl(string eventsUrl)
+    {
+        const string prefix = "https://api.github.com/event-subscriptions/";
+        const string suffix = "/events";
+        if (!eventsUrl.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            || !eventsUrl.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        var id = eventsUrl[prefix.Length..^suffix.Length];
+        return id.Length > 0 && id.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-') ? id : null;
+    }
+
     /// <summary>Wait before the next connection attempt: short after a normal end, backing off after failures.</summary>
     internal static TimeSpan RetryDelay(int consecutiveFailures) => consecutiveFailures <= 0
         ? TimeSpan.FromSeconds(5)
         : TimeSpan.FromSeconds(Math.Min(30 * Math.Pow(2, consecutiveFailures - 1), 15 * 60));
+
+    /// <summary>
+    /// The failure count after an attempt: a stream that stayed connected for a while was healthy,
+    /// whatever ended it (idle timeout, sleep, network drop), so the next attempt comes quickly.
+    /// Anything shorter (a failed create, a 404 right after creating, a stream that drops at once)
+    /// counts as a failure, so a lasting problem backs off instead of looping every few seconds.
+    /// </summary>
+    internal static int NextFailureCount(int failures, TimeSpan connectedFor) =>
+        connectedFor >= MinHealthyConnection ? 0 : failures + 1;
 
     // ── Listeners ───────────────────────────────────────────────────────
 
@@ -186,110 +293,122 @@ public sealed class PrEventService : IDisposable
 
             foreach (var key in _listeners.Keys.Where(k => !wanted.ContainsKey(k)).ToList())
             {
-                _listeners[key].Cancel();
-                _listeners[key].Dispose();
+                _listeners[key].DeleteSubscriptionOnStop = true;
+                Stop(_listeners[key]);
                 _listeners.Remove(key);
             }
 
             foreach (var (key, url) in wanted)
             {
                 if (_listeners.ContainsKey(key)) continue;
-                var cts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
-                _listeners[key] = cts;
-                _ = Task.Run(() => ListenAsync(key, url, cts.Token));
+                var listener = new Listener(CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token));
+                var token = listener.Cts.Token; // read now: Stop may dispose the source before the task runs
+                _listeners[key] = listener;
+                _ = Task.Run(() => ListenAsync(key, url, listener, token));
             }
         }
     }
 
-    private void StopAll()
+    private void StopAll(bool deleteSubscriptions = false)
     {
         lock (_gate)
         {
-            foreach (var cts in _listeners.Values)
+            foreach (var listener in _listeners.Values)
             {
-                cts.Cancel();
-                cts.Dispose();
+                listener.DeleteSubscriptionOnStop = deleteSubscriptions;
+                Stop(listener);
             }
             _listeners.Clear();
         }
     }
 
+    private static void Stop(Listener listener)
+    {
+        listener.Cts.Cancel();
+        listener.Cts.Dispose();
+    }
+
     private enum StreamOutcome { Ended, Gone, Unauthorized, NotEnabled, Failed }
 
-    /// <summary>
-    /// The failure count after an attempt: a stream that stayed connected for a while was healthy,
-    /// whatever ended it (idle timeout, sleep, network drop), so the next attempt comes quickly.
-    /// Anything shorter (a failed create, a 404 right after creating, a stream that drops at once)
-    /// counts as a failure, so a lasting problem backs off instead of looping every few seconds.
-    /// </summary>
-    internal static int NextFailureCount(int failures, TimeSpan connectedFor) =>
-        connectedFor >= MinHealthyConnection ? 0 : failures + 1;
-
-    private static readonly TimeSpan MinHealthyConnection = TimeSpan.FromMinutes(1);
-
     /// <summary>Keeps one PR's subscription stream open until cancelled, reconnecting as needed.</summary>
-    private async Task ListenAsync(string key, string prUrl, CancellationToken ct)
+    private async Task ListenAsync(string key, string prUrl, Listener listener, CancellationToken ct)
     {
         string? eventsUrl = null;
         string? lastProblem = null;
         var failures = 0;
 
-        while (!ct.IsCancellationRequested)
+        try
         {
-            StreamOutcome outcome;
-            string? problem = null;
-            var connectedFor = TimeSpan.Zero;
-            try
+            while (!ct.IsCancellationRequested)
             {
-                var createFailure = StreamOutcome.Failed;
-                if (eventsUrl is null)
-                    (eventsUrl, createFailure) = await CreateSubscriptionAsync(prUrl, ct);
+                StreamOutcome outcome;
+                string? problem = null;
+                var connectedFor = TimeSpan.Zero;
+                try
+                {
+                    if (eventsUrl is null)
+                    {
+                        string? createProblem;
+                        (eventsUrl, outcome, createProblem) = await CreateSubscriptionAsync(prUrl, ct);
+                        problem = createProblem;
+                    }
+                    else
+                    {
+                        outcome = StreamOutcome.Failed;
+                    }
 
-                if (eventsUrl is null)
-                    (outcome, problem) = (createFailure, "could not create the event subscription");
-                else
-                    (outcome, problem, connectedFor) = await StreamAsync(key, eventsUrl, ct);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                return;
-            }
-            catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
-            {
-                // Before the stream connected. OperationCanceledException without ct: the idle timeout fired.
-                outcome = StreamOutcome.Failed;
-                problem = ex is OperationCanceledException ? "the event stream did not answer" : ex.Message;
-            }
-
-            switch (outcome)
-            {
-                case StreamOutcome.NotEnabled:
-                    _logger.Warn("PrEventService: GitHub reports event subscriptions are not enabled; stopping all listeners.");
-                    lock (_gate) _available = false;
-                    StopAll();
+                    if (eventsUrl is not null)
+                        (outcome, problem, connectedFor) = await StreamAsync(key, eventsUrl, ct);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
                     return;
-                case StreamOutcome.Gone:
-                    eventsUrl = null; // expired (24 h) or deleted: create it again
-                    problem ??= "the subscription was not found (expired?); creating it again";
-                    break;
-                case StreamOutcome.Unauthorized:
-                    lock (_gate) _tokenTask = null;
-                    break;
-            }
+                }
+                catch (Exception ex)
+                {
+                    // Before the stream connected. OperationCanceledException without ct: the idle timeout
+                    // fired. Anything unexpected is caught too: a dead loop would never be restarted.
+                    outcome = StreamOutcome.Failed;
+                    problem = ex switch
+                    {
+                        OperationCanceledException => "the event stream did not answer",
+                        HttpRequestException or IOException => ex.Message,
+                        _ => $"unexpected {ex.GetType().Name}: {ex.Message}",
+                    };
+                }
 
-            failures = NextFailureCount(failures, connectedFor);
-            if (problem is not null && problem != lastProblem)
-                _logger.Warn($"PrEventService: {key}: {problem}");
-            lastProblem = problem;
+                switch (outcome)
+                {
+                    case StreamOutcome.NotEnabled:
+                        _logger.Warn("PrEventService: GitHub reports event subscriptions are not enabled; stopping all listeners.");
+                        lock (_gate) _available = false;
+                        StopAll();
+                        return;
+                    case StreamOutcome.Gone:
+                        eventsUrl = null; // expired (24 h) or deleted: create it again
+                        problem ??= "the subscription was not found (expired?); creating it again";
+                        break;
+                    case StreamOutcome.Unauthorized:
+                        lock (_gate) _tokenTask = null;
+                        break;
+                }
 
-            try
-            {
+                failures = NextFailureCount(failures, connectedFor);
+                if (problem is not null && problem != lastProblem)
+                    _logger.Warn($"PrEventService: {key}: {problem}");
+                lastProblem = problem;
+
                 await Task.Delay(RetryDelay(failures), ct);
             }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Stopped while waiting to reconnect.
+        }
+        finally
+        {
+            if (listener.DeleteSubscriptionOnStop && eventsUrl is not null && !_disposeCts.IsCancellationRequested)
+                _ = DeleteSubscriptionAsync(key, eventsUrl);
         }
     }
 
@@ -297,7 +416,8 @@ public sealed class PrEventService : IDisposable
     /// Creates (or reuses: creation is idempotent) the subscription and returns its events URL,
     /// or null with the reason it failed.
     /// </summary>
-    private async Task<(string? EventsUrl, StreamOutcome Failure)> CreateSubscriptionAsync(string prUrl, CancellationToken ct)
+    private async Task<(string? EventsUrl, StreamOutcome Failure, string? Problem)> CreateSubscriptionAsync(
+        string prUrl, CancellationToken ct)
     {
         string? output, stderr;
         int exitCode;
@@ -316,9 +436,45 @@ public sealed class PrEventService : IDisposable
 
         if (exitCode == 0 && output?.Trim() is { Length: > 0 } url
             && url.StartsWith("https://api.github.com/", StringComparison.OrdinalIgnoreCase))
-            return (url, StreamOutcome.Failed);
+            return (url, StreamOutcome.Failed, null);
 
-        return (null, IsNotEnabled(stderr) ? StreamOutcome.NotEnabled : StreamOutcome.Failed);
+        if (IsNotEnabled(stderr))
+            return (null, StreamOutcome.NotEnabled, null);
+
+        var reason = FirstLine(stderr)
+                     ?? (output is null ? "gh could not be run or timed out" : $"gh exited with code {exitCode}");
+        return (null, StreamOutcome.Failed, $"could not create the event subscription: {reason}");
+    }
+
+    /// <summary>Deletes the subscription of a PR that is no longer watched, freeing a place under the account limit.</summary>
+    private async Task DeleteSubscriptionAsync(string key, string eventsUrl)
+    {
+        if (SubscriptionIdFromEventsUrl(eventsUrl) is not { } id)
+            return;
+
+        var ct = _disposeCts.Token;
+        try
+        {
+            await _ghSlots.WaitAsync(ct);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        try
+        {
+            var (output, stderr, exitCode) = await GhCli.RunAsync(_logger, "PrEventService", ct,
+                "event", "subscription", "delete", id);
+            if (exitCode == 0)
+                _logger.Info($"PrEventService: {key}: subscription deleted.");
+            else if (output is not null)
+                _logger.Warn($"PrEventService: {key}: could not delete subscription {id}: {FirstLine(stderr) ?? $"exit {exitCode}"}");
+        }
+        finally
+        {
+            _ghSlots.Release();
+        }
     }
 
     private async Task<(StreamOutcome Outcome, string? Problem, TimeSpan ConnectedFor)> StreamAsync(
@@ -429,7 +585,7 @@ public sealed class PrEventService : IDisposable
                 _refreshPending = false;
                 _lastEventRefresh = DateTimeOffset.UtcNow;
             }
-            if (_polling is { } polling)
+            if (!_disposeCts.IsCancellationRequested && _polling is { } polling)
                 await polling.RequestRefreshAsync();
         });
     }

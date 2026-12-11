@@ -156,6 +156,8 @@ public sealed class PollingService : IDisposable
 
     private async Task PollAsync(bool rerunIfBusy = false)
     {
+        if (_disposed)
+            return; // a late timer tick or event refresh during shutdown: _pollLock is disposed
         if (!await _pollLock.WaitAsync(0))
         {
             // another poll is already in progress — skip, or have it poll again when it is done
@@ -322,8 +324,9 @@ public sealed class PollingService : IDisposable
             MemoryDiagnostics.Log(_logger, "poll-end");
             MaybeTrimMemory();
             _pollLock.Release();
+            // Without rerunIfBusy: a poll that took the lock in between started after the request, so it covers it.
             if (_rerunRequested && !_disposed)
-                _ = PollAsync(rerunIfBusy: true);
+                _ = PollAsync();
         }
     }
 

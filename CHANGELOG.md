@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Instant updates for your own PRs (GitHub preview).** A new setting on the General tab, off by default. When it is on, PR Monitor listens to GitHub event subscriptions on up to 20 of your own open PRs and refreshes within seconds when CI finishes, a review comes in, the branch is pushed or gets a conflict, or the PR is merged or closed, instead of waiting for the next poll. Polling keeps running to find new PRs. Event subscriptions are a GitHub preview that only works on github.com for accounts that have it enabled; the setting checks this and shows whether it works for your account. The events are read in-process, so no extra `gh` processes keep running.
+- **Instant updates for your own PRs (GitHub preview).** A new setting on the General tab, off by default. When it is on, PR Monitor listens to GitHub event subscriptions on up to 20 of your own open PRs and refreshes within seconds when CI finishes, a review comes in, the branch is pushed or gets a conflict, or the PR is merged or closed, instead of waiting for the next poll. Polling keeps running to find new PRs. Event subscriptions are a GitHub preview that only works on github.com for accounts that have it enabled; the setting checks this and shows whether it works for your account. When the check cannot be completed (for example because there is no network yet when PR Monitor starts with Windows), it is repeated every few minutes. The events are read in-process, so no extra `gh` processes keep running, and the subscription of a PR that is merged, closed or no longer watched is deleted again.
 
 ## [1.18.0] - 2026-11-10
 
