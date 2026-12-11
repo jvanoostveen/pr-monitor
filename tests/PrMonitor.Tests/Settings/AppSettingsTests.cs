@@ -18,6 +18,7 @@ public class AppSettingsTests
         Assert.True(result.AutoMergeExpanded);
         Assert.True(result.ReviewExpanded);
         Assert.True(result.AlwaysOnTop);
+        Assert.False(result.UseEventSubscriptions);
     }
 
     [Fact]

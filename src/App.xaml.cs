@@ -27,6 +27,7 @@ public partial class App : System.Windows.Application
     private GitHubService? _github;
     private FlakinessService? _flakinessService;
     private StatisticsService? _statisticsService;
+    private PrEventService? _prEvents;
     private SettingsWindow? _settingsWindow;
     private AboutWindow? _aboutWindow;
     private StatsWindow? _statsWindow;
@@ -81,6 +82,11 @@ public partial class App : System.Windows.Application
 
         // ── Services ───────────────────────────────────────────────
         _polling = new PollingService(_github, settings, _logger);
+
+        var prEvents = new PrEventService(settings, _logger);
+        _prEvents = prEvents;
+        prEvents.Subscribe(_polling);
+        prEvents.ApplySettings();
 
         _notifications = new NotificationService(settings);
         _notifications.Initialize();
@@ -140,11 +146,13 @@ public partial class App : System.Windows.Application
             }
 
             var settingsVm = new SettingsViewModel(settings, provider =>
-                (provider == AppSettings.FlakinessAiProviderClaude ? (IFlakinessAnalyzer)claude : copilot).CheckAsync());
+                (provider == AppSettings.FlakinessAiProviderClaude ? (IFlakinessAnalyzer)claude : copilot).CheckAsync(),
+                prEvents.CheckAvailabilityAsync);
             var settingsWindow = new SettingsWindow(settingsVm, onSaved: () =>
             {
                 // Apply new polling interval live and refresh data immediately
                 _polling.UpdateInterval(settings.PollingIntervalSeconds);
+                prEvents.ApplySettings();
 
                 // Apply hidden/unhidden settings immediately to the current snapshot.
                 if (_polling.LatestSnapshot is { } latest)
@@ -253,6 +261,7 @@ public partial class App : System.Windows.Application
     protected override void OnExit(ExitEventArgs e)
     {
         _mainWindow?.PersistCurrentWindowState();
+        _prEvents?.Dispose();
         _polling?.Dispose();
         _notifications?.Dispose();
         _trayIcon?.Dispose();

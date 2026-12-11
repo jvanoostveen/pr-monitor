@@ -19,15 +19,22 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
 
     private readonly AppSettings _settings;
     private readonly Func<string, Task<AnalyzerCheckResult>>? _checkFlakinessAiProvider;
+    private readonly Func<Task<AnalyzerCheckResult>>? _checkEventSubscriptions;
 
     /// <param name="checkFlakinessAiProvider">Checks whether the given flakiness AI provider is usable.
     /// When null (tests), no provider checks run.</param>
-    public SettingsViewModel(AppSettings settings, Func<string, Task<AnalyzerCheckResult>>? checkFlakinessAiProvider = null)
+    /// <param name="checkEventSubscriptions">Checks whether GitHub event subscriptions work for this
+    /// account. When null (tests), no check runs.</param>
+    public SettingsViewModel(AppSettings settings,
+        Func<string, Task<AnalyzerCheckResult>>? checkFlakinessAiProvider = null,
+        Func<Task<AnalyzerCheckResult>>? checkEventSubscriptions = null)
     {
         _settings = settings;
         _checkFlakinessAiProvider = checkFlakinessAiProvider;
+        _checkEventSubscriptions = checkEventSubscriptions;
         _organizationsText = string.Join(Environment.NewLine, settings.Organizations);
         _pollingIntervalSeconds = settings.PollingIntervalSeconds;
+        _useEventSubscriptions = settings.UseEventSubscriptions;
         _autoStartWithWindows = settings.AutoStartWithWindows;
         _compactMode = settings.CompactMode;
         _showChangelogAfterUpdate = settings.ShowChangelogAfterUpdate;
@@ -101,6 +108,62 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
     {
         get => _pollingIntervalSeconds;
         set => SetField(ref _pollingIntervalSeconds, Math.Max(30, value)); // minimum 30s
+    }
+
+    private bool _useEventSubscriptions;
+    /// <summary>Instant updates via GitHub event subscriptions; turning it on runs the availability check.</summary>
+    public bool UseEventSubscriptions
+    {
+        get => _useEventSubscriptions;
+        set
+        {
+            if (value == _useEventSubscriptions) return;
+            SetField(ref _useEventSubscriptions, value);
+            if (value)
+            {
+                _ = CheckEventSubscriptionsAsync();
+            }
+            else
+            {
+                EventSubscriptionsState = ProviderCheckState.None;
+                EventSubscriptionsMessage = "";
+            }
+        }
+    }
+
+    private ProviderCheckState _eventSubscriptionsState;
+    public ProviderCheckState EventSubscriptionsState
+    {
+        get => _eventSubscriptionsState;
+        private set => SetField(ref _eventSubscriptionsState, value);
+    }
+
+    private string _eventSubscriptionsMessage = "";
+    public string EventSubscriptionsMessage
+    {
+        get => _eventSubscriptionsMessage;
+        private set => SetField(ref _eventSubscriptionsMessage, value);
+    }
+
+    private int _eventSubscriptionsCheckVersion;
+
+    /// <summary>
+    /// Checks whether event subscriptions work for this account and shows the outcome. A check that
+    /// finishes after a newer one was started, or after the setting was turned off, is discarded.
+    /// </summary>
+    public async Task CheckEventSubscriptionsAsync()
+    {
+        if (_checkEventSubscriptions is null) return;
+
+        var version = ++_eventSubscriptionsCheckVersion;
+        EventSubscriptionsState = ProviderCheckState.Checking;
+        EventSubscriptionsMessage = "Checking…";
+
+        var result = await _checkEventSubscriptions();
+        if (version != _eventSubscriptionsCheckVersion || !_useEventSubscriptions) return;
+
+        EventSubscriptionsState = result.IsReady ? ProviderCheckState.Ready : ProviderCheckState.Failed;
+        EventSubscriptionsMessage = result.Message;
     }
 
     private bool _autoStartWithWindows;
@@ -469,6 +532,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
             .ToList();
 
         _settings.PollingIntervalSeconds = _pollingIntervalSeconds;
+        _settings.UseEventSubscriptions = _useEventSubscriptions;
         _settings.AutoStartWithWindows = _autoStartWithWindows;
         _settings.CompactMode = _compactMode;
         _settings.ShowChangelogAfterUpdate = _showChangelogAfterUpdate;

@@ -178,6 +178,7 @@ Right-click the tray icon and choose **Settings** to:
 
 - Add the GitHub **organisations** to include in search results (leave empty for personal repos only)
 - Adjust the **polling interval** (default: 120 seconds)
+- Turn on **Instant updates for my own PRs (GitHub preview)** (off by default). PR Monitor then listens to GitHub event subscriptions on up to 20 of your own open PRs and refreshes within seconds when CI finishes, a review comes in, the branch is pushed or gets a conflict, or the PR is merged or closed. Polling keeps running to find new PRs. Event subscriptions are a GitHub preview: they only work on github.com, for accounts that have it enabled, and need GitHub CLI 2.105 or newer. The setting shows whether they work for your account
 - Enable **auto-start with Windows**
 - Toggle **Show what's new after an update** — opens the changelog automatically on the first start after an update (on by default)
 - Configure **Notifications** — choose when to show toasts: **Always** (default), **Only when window is closed**, or **Never**, with per-event-type toggles for CI failures, review requests, and more
