@@ -88,6 +88,7 @@ pr-monitor/
 │   │   ├── GhCli.cs                    # Shared gh launcher (UTF-8, timeout, process-tree kill)
 │   │   ├── GitHubService.cs            # GraphQL via `gh api graphql` + workflow run helpers
 │   │   ├── PollingService.cs           # Timer polling + delta events (incl. MyPrs CI changes)
+│   │   ├── PrEventService.cs           # GitHub event subscriptions (preview) → early poll on own PRs
 │   │   ├── NotificationService.cs      # Windows toast on PR changes + Notify() helper
 │   │   ├── UpdateService.cs            # GitHub latest release check + version compare
 │   │   ├── CopilotService.cs           # GitHub Models API (gpt-4o-mini) flakiness analysis
@@ -145,6 +146,18 @@ User runs `gh auth login` once. Username is auto-detected via `gh api user` and 
 - `Polled(PollSnapshot)` — full snapshot after each poll cycle
 
 `PollingService` also writes lightweight diagnostics log entries for poll start/end and poll exceptions. Additional events: `PollFailed` (on exception) and `MentionDetected` (bypasses `PrChanged` and the initial-batch suppression).
+
+`RefreshAsync()` skips when a poll is already running. `RequestRefreshAsync()` instead sets `_rerunRequested`, and the running poll starts one more poll after it releases `_pollLock`: the running poll may have read GitHub before the change that triggered the request. The flag is cleared when a poll takes the lock.
+
+### Event subscriptions (instant updates, GitHub preview)
+`PrEventService` ([src/Services/PrEventService.cs](src/Services/PrEventService.cs)) shortens the delay between a change on one of your own PRs and the UI from up to one polling interval to seconds. It only triggers polls; polling stays the source of truth and still discovers new PRs.
+- **Setting**: `UseEventSubscriptions` (off by default). `ApplySettings()` runs at startup and after every Settings save: off stops all listeners, on runs `CheckAvailabilityAsync()` (`gh event subscription list --json id`, which creates nothing) until it succeeds once. `ClassifyAvailability` turns the gh outcome into the ✓/✗ message the Settings window shows (not enabled for the account, gh too old, gh missing).
+- **Watched PRs**: on every `Polled`, `Reconcile` computes `SelectWatchedPrs` (auto-merge, own hotfixes, My PRs, drafts; github.com only; at most `MaxWatchedPrs` = 20), cancels listeners for PRs that left the list and starts one for each new PR. A withheld or failed poll raises no `Polled`, so the set does not change then.
+- **Listener**: one async loop per PR. It creates or reuses the subscription with a short-lived `gh event subscription create --resource <pr> --event <types> --json eventsUrl` (creation is idempotent for the same resource and event types, also after a crash), then reads the events URL as a server-sent-events stream in-process: a shared `HttpClient` over HTTP/2 with the token from `gh auth token`. Deliberately not a long-running `gh event listen --follow` per PR: each one measured ~65 MB private memory and outlives PR Monitor when it is killed.
+- **Reconnect**: after a stream that stayed connected for at least a minute (whatever ended it: a server close, the 10-minute idle timeout, sleep or a network drop) the next attempt follows in 5 s. Anything shorter counts as a failure (`NextFailureCount`) and backs off from 30 s doubling to 15 min (`RetryDelay`), so a lasting problem never loops. 404/410 (the subscription expired after 24 h) recreate it, 401 refetches the token, 403 "not enabled" marks the feature unavailable for the session and stops every listener. A failure is logged only when its message differs from the previous one for that PR. Events during a reconnect gap are not replayed; the next regular poll catches them.
+- **gh calls**: at most two short-lived `gh` calls run at once (`_ghSlots`), and all listeners share one `gh auth token` lookup, so 20 listeners starting together don't start 40 gh processes. The token is only kept in memory.
+- **Events**: any `data:` (or bare JSON) line counts as "this PR changed" (`IsEventLine`); the payload is not parsed. Events are debounced (5 s) and event-triggered polls are at least 30 s apart, then `PollingService.RequestRefreshAsync()` runs a normal poll, so delta detection, notifications and statistics work unchanged.
+- **Event types**: `check_suite.status.changed`, `state.changed`, `review.submitted`, `head.changed`, `merge_conflict` (all `com.github.pull_request.*.v1`). Changing this set creates new subscriptions; the old ones expire after 24 h.
 
 ### Failure handling (never show "no PRs" for a failed call)
 - `GitHubService.RunGraphQlAsync` either returns a usable response or throws `GitHubApiException` — it never returns `null`/empty. It fails on non-zero `gh` exit, empty output, unparseable JSON, and on a GraphQL `errors` array without usable `data.search.nodes`. Each page is retried up to `GraphQlMaxAttempts` (3) with 2 s / 5 s backoff before throwing.
@@ -469,6 +482,7 @@ Every GraphQL query in `GitHubService` — the three search queries used by poll
 {
   "organizations": ["org1", "org2"],
   "pollingIntervalSeconds": 120,
+  "useEventSubscriptions": false,
   "autoStartWithWindows": true,
   "compactMode": false,
   "gitHubUsername": "your-username",

@@ -25,6 +25,8 @@ public partial class SettingsWindow : Window
         {
             if (_viewModel.FlakinessAnalysisEnabled)
                 _ = _viewModel.CheckFlakinessAiProviderAsync();
+            if (_viewModel.UseEventSubscriptions)
+                _ = _viewModel.CheckEventSubscriptionsAsync();
         };
     }
 
@@ -54,6 +56,9 @@ public partial class SettingsWindow : Window
 
     private void CheckFlakinessAiProvider_Click(object sender, RoutedEventArgs e) =>
         _ = _viewModel.CheckFlakinessAiProviderAsync();
+
+    private void CheckEventSubscriptions_Click(object sender, RoutedEventArgs e) =>
+        _ = _viewModel.CheckEventSubscriptionsAsync();
 
     private void LabelRuleAdd_Click(object sender, RoutedEventArgs e) => _viewModel.AddLabelRule();
 

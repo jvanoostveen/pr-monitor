@@ -34,6 +34,12 @@ public sealed class AppSettings
     public int PollingIntervalSeconds { get; set; } = 120;
 
     /// <summary>
+    /// Whether to listen to GitHub event subscriptions (preview) on your own PRs and poll as soon
+    /// as one changes. Off by default: the preview is not enabled for every account.
+    /// </summary>
+    public bool UseEventSubscriptions { get; set; } = false;
+
+    /// <summary>
     /// Whether the app should start automatically with Windows.
     /// </summary>
     public bool AutoStartWithWindows { get; set; } = true;

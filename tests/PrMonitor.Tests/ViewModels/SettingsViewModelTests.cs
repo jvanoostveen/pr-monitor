@@ -119,6 +119,42 @@ public class SettingsViewModelTests
         Assert.Equal("Claude ready", vm.FlakinessAiProviderMessage);
     }
 
+    // ── Event subscriptions check ─────────────────────────────────────
+
+    [Fact]
+    public async Task CheckEventSubscriptions_CheckedAgainDuringCheck_ShowsOnlyTheNewestResult()
+    {
+        var pending = new Queue<TaskCompletionSource<AnalyzerCheckResult>>([new(), new()]);
+        var first = pending.Peek();
+        var vm = new SettingsViewModel(MakeSettings(), checkEventSubscriptions: () => pending.Dequeue().Task);
+
+        vm.UseEventSubscriptions = true;
+        var second = pending.Peek();
+        var secondCheck = vm.CheckEventSubscriptionsAsync();
+        second.SetResult(new(true, "enabled"));
+        first.SetResult(new(false, "not enabled"));
+        await secondCheck;
+
+        Assert.Equal(SettingsViewModel.ProviderCheckState.Ready, vm.EventSubscriptionsState);
+        Assert.Equal("enabled", vm.EventSubscriptionsMessage);
+    }
+
+    [Fact]
+    public async Task CheckEventSubscriptions_TurnedOffDuringCheck_ClearsStatusAndDiscardsResult()
+    {
+        var pending = new TaskCompletionSource<AnalyzerCheckResult>();
+        var vm = new SettingsViewModel(MakeSettings(), checkEventSubscriptions: () => pending.Task);
+        vm.UseEventSubscriptions = true;
+        var check = vm.CheckEventSubscriptionsAsync();
+
+        vm.UseEventSubscriptions = false;
+        pending.SetResult(new(false, "not enabled"));
+        await check;
+
+        Assert.Equal(SettingsViewModel.ProviderCheckState.None, vm.EventSubscriptionsState);
+        Assert.Equal("", vm.EventSubscriptionsMessage);
+    }
+
     // ── Notification mode radio logic ─────────────────────────────────
 
     [Fact]
@@ -196,6 +232,7 @@ public class SettingsViewModelTests
         { vm => vm.ShowChangelogAfterUpdate = !vm.ShowChangelogAfterUpdate, s => s.ShowChangelogAfterUpdate },
         { vm => vm.VerboseLogging = !vm.VerboseLogging, s => s.VerboseLogging },
         { vm => vm.AlwaysOnTop = !vm.AlwaysOnTop, s => s.AlwaysOnTop },
+        { vm => vm.UseEventSubscriptions = !vm.UseEventSubscriptions, s => s.UseEventSubscriptions },
     };
 
     [Theory]

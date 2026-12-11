@@ -438,6 +438,38 @@
                                     Value="{Binding PollingIntervalSeconds}"/>
                         </StackPanel>
 
+                        <!-- Event subscriptions (GitHub preview) -->
+                        <CheckBox Margin="0,16,0,0"
+                                  IsChecked="{Binding UseEventSubscriptions}"
+                                  Content="Instant updates for my own PRs (GitHub preview)"/>
+                        <TextBlock Foreground="#6E7681" FontSize="11" Margin="24,2,0,0" TextWrapping="Wrap"
+                                   Text="Listens to GitHub event subscriptions on your own PRs and refreshes as soon as CI finishes, a review comes in, or a PR is merged or closed. Polling keeps running to find new PRs. Only works on github.com, for accounts with the preview enabled."/>
+                        <DockPanel Margin="24,6,0,0">
+                            <Button DockPanel.Dock="Right" Content="Check again"
+                                    Width="100" Margin="8,0,0,0"
+                                    Style="{StaticResource SecondaryButton}"
+                                    IsEnabled="{Binding UseEventSubscriptions}"
+                                    Click="CheckEventSubscriptions_Click"/>
+                            <TextBlock FontSize="11" TextWrapping="Wrap" VerticalAlignment="Center">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Foreground" Value="#8B949E"/>
+                                        <Setter Property="Text" Value="{Binding EventSubscriptionsMessage}"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding EventSubscriptionsState}" Value="Ready">
+                                                <Setter Property="Foreground" Value="#3FB950"/>
+                                                <Setter Property="Text" Value="{Binding EventSubscriptionsMessage, StringFormat='✓ {0}'}"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding EventSubscriptionsState}" Value="Failed">
+                                                <Setter Property="Foreground" Value="#F85149"/>
+                                                <Setter Property="Text" Value="{Binding EventSubscriptionsMessage, StringFormat='✗ {0}'}"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+                        </DockPanel>
+
                         <!-- Auto-start -->
                         <CheckBox Margin="0,16,0,0"
                                   IsChecked="{Binding AutoStartWithWindows}"

@@ -30,6 +30,7 @@ Views/            TrayIconManager, IconGenerator, AboutWindow, SettingsWindow, F
 | `GhCli` | The one way to start `gh`: UTF-8 output, 2-minute timeout, process-tree kill |
 | `GitHubService` | All `gh api graphql` calls; PR queries; per-PR check runs; workflow run helpers; mention notifications |
 | `PollingService` | Timer (120 s default); emits `PrChanged`, `Polled`, `PollFailed`, `MentionDetected` |
+| `PrEventService` | Opt-in (GitHub preview): event-subscription streams on your own PRs; an event triggers `PollingService.RequestRefreshAsync()` |
 | `NotificationService` | Windows toast via `Microsoft.Toolkit.Uwp.Notifications`; honours `NotificationMode` |
 | `UpdateService` | Checks latest GitHub release; timer (30 s after startup, then 24 h); downloads, SHA-256-verifies and installs an update via a path-free `.bat` |
 | `CopilotService` | GitHub Models API (`gpt-4o-mini`) — flakiness classification |

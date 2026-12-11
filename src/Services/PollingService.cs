@@ -132,8 +132,21 @@ public sealed class PollingService : IDisposable
     /// </summary>
     public Task RefreshAsync() => PollAsync();
 
+    /// <summary>
+    /// Like <see cref="RefreshAsync"/>, but when a poll is already running it polls once more after
+    /// that one, instead of skipping: the running poll may have read the state before the change
+    /// that triggered this request.
+    /// </summary>
+    public Task RequestRefreshAsync() => PollAsync(rerunIfBusy: true);
+
+    /// <summary>Set when a <see cref="RequestRefreshAsync"/> found a poll running; cleared when a poll starts.</summary>
+    private volatile bool _rerunRequested;
+
+    private volatile bool _disposed;
+
     public void Dispose()
     {
+        _disposed = true;
         _timer?.Stop();
         _timer?.Dispose();
         _pollLock.Dispose();
@@ -141,10 +154,15 @@ public sealed class PollingService : IDisposable
 
     // ── Core polling logic ──────────────────────────────────────────────
 
-    private async Task PollAsync()
+    private async Task PollAsync(bool rerunIfBusy = false)
     {
         if (!await _pollLock.WaitAsync(0))
-            return; // another poll is already in progress — skip
+        {
+            // another poll is already in progress — skip, or have it poll again when it is done
+            if (rerunIfBusy) _rerunRequested = true;
+            return;
+        }
+        _rerunRequested = false;
         try
         {
         try
@@ -304,6 +322,8 @@ public sealed class PollingService : IDisposable
             MemoryDiagnostics.Log(_logger, "poll-end");
             MaybeTrimMemory();
             _pollLock.Release();
+            if (_rerunRequested && !_disposed)
+                _ = PollAsync(rerunIfBusy: true);
         }
     }
 
